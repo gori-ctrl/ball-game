@@ -1,0 +1,531 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>極・ブロック崩し - SUPER ARCADE</title>
+    <style>
+        body {
+            margin: 0;
+            background: #09090e;
+            color: white;
+            font-family: 'Helvetica Neue', Arial, sans-serif;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            height: 100vh;
+            overflow: hidden;
+        }
+        #gameContainer {
+            position: relative;
+        }
+        canvas {
+            background: #020208;
+            border: 4px solid #4a90e2;
+            box-shadow: 0 0 35px rgba(74, 144, 226, 0.4);
+            border-radius: 6px;
+            transition: transform 0.05s ease-out; /* 画面揺れ用 */
+        }
+        .ui-container {
+            display: flex;
+            justify-content: space-between;
+            width: 480px;
+            margin-bottom: 10px;
+        }
+        .score-board { font-size: 22px; font-weight: bold; color: #00d2ff; text-shadow: 0 0 10px rgba(0,210,255,0.5); }
+        .combo-board { font-size: 22px; font-weight: bold; color: #ff3366; min-width: 150px; text-align: right; text-shadow: 0 0 10px rgba(255,51,102,0.5); }
+        p { color: #aaa; font-size: 13px; margin-top: 10px; text-align: center; line-height: 1.5; }
+        .highlight { color: #ffbd33; font-weight: bold; }
+    </style>
+</head>
+<body>
+
+    <div class="ui-container">
+        <div class="score-board">SCORE: <span id="scoreText">0</span></div>
+        <div class="combo-board"><span id="comboText"></span></div>
+    </div>
+    <div id="gameContainer">
+        <canvas id="gameCanvas" width="480" height="320"></canvas>
+    </div>
+    <p>
+        パドルの端で打つと角度変化！アイテムをキャッチせよ！<br>
+        <span class="highlight">【レーザー獲得時】Spaceキー または 画面タップでビーム発射！</span>
+    </p>
+
+<script>
+    const canvas = document.getElementById("gameCanvas");
+    const ctx = canvas.getContext("2d");
+    const scoreText = document.getElementById("scoreText");
+    const comboText = document.getElementById("comboText");
+
+    // ゲーム状態
+    let score = 0;
+    let combo = 0;
+    let comboTimer = 0;
+    let shakeDuration = 0; // 画面揺れタイマー
+
+    // ボール（複数対応、貫通フラグ 'isFire' を追加）
+    let balls = [{
+        x: canvas.width / 2,
+        y: canvas.height - 30,
+        dx: 3,
+        dy: -3,
+        radius: 8,
+        color: "#00d2ff",
+        isFire: false
+    }];
+
+    // パドルの設定
+    const basePaddleWidth = 75;
+    let paddleWidth = basePaddleWidth;
+    const paddleHeight = 10;
+    let paddleX = (canvas.width - paddleWidth) / 2;
+    let paddleColor = "#00d2ff";
+    let powerUpTimer = 0; 
+    let currentPowerUp = null; // 'widen', 'laser', 'fire'
+
+    // レーザー＆パーティクル＆鉄ブロック用配列
+    let lasers = [];
+    let particles = [];
+    let items = [];
+
+    // ブロックの設定
+    const brickRowCount = 4;
+    const brickColumnCount = 6;
+    const brickWidth = 65;
+    const brickHeight = 16;
+    const brickPadding = 8;
+    const brickOffsetTop = 40;
+    const brickOffsetLeft = 24;
+
+    const bricks = [];
+    const colors = ["#ff5733", "#ffbd33", "#33ff57", "#3357ff"];
+    const itemTypes = ['widen', 'multiball', 'laser', 'fire'];
+
+    // ブロック初期化
+    for (let c = 0; c < brickColumnCount; c++) {
+        bricks[c] = [];
+        for (let r = 0; r < brickRowCount; r++) {
+            // 15%の確率で絶対壊れない「鉄ブロック(stone)」を配置、それ以外は通常ブロック
+            const isStone = Math.random() < 0.15;
+            
+            let hasItem = null;
+            if (!isStone) {
+                // 30%の確率でアイテム持ち
+                hasItem = Math.random() < 0.30 ? itemTypes[Math.floor(Math.random() * itemTypes.length)] : null;
+            }
+
+            bricks[c][r] = { 
+                x: 0, 
+                y: 0, 
+                status: 1, 
+                isStone: isStone,
+                color: isStone ? "#888888" : colors[r % colors.length], 
+                item: hasItem 
+            };
+        }
+    }
+
+    // 操作イベント
+    document.addEventListener("mousemove", mouseMoveHandler, false);
+    document.addEventListener("touchmove", touchMoveHandler, { passive: false });
+    document.addEventListener("keydown", keyDownHandler, false);
+    canvas.addEventListener("touchstart", canvasTouchHandler, false);
+
+    function mouseMoveHandler(e) {
+        const relativeX = e.clientX - canvas.getBoundingClientRect().left;
+        if (relativeX > 0 && relativeX < canvas.width) {
+            paddleX = relativeX - paddleWidth / 2;
+        }
+    }
+
+    function touchMoveHandler(e) {
+        e.preventDefault();
+        const touch = e.touches[0];
+        const relativeX = touch.clientX - canvas.getBoundingClientRect().left;
+        if (relativeX > 0 && relativeX < canvas.width) {
+            paddleX = relativeX - paddleWidth / 2;
+        }
+    }
+
+    function keyDownHandler(e) {
+        if (e.code === "Space" && currentPowerUp === 'laser') {
+            fireLaser();
+        }
+    }
+
+    function canvasTouchHandler(e) {
+        if (currentPowerUp === 'laser') {
+            fireLaser();
+        }
+    }
+
+    // レーザー発射処理
+    function fireLaser() {
+        lasers.push({ x: paddleX + 10, y: canvas.height - paddleHeight, dy: -6 });
+        lasers.push({ x: paddleX + paddleWidth - 10, y: canvas.height - paddleHeight, dy: -6 });
+    }
+
+    // エフェクト: 火花パーティクルの生成
+    function createParticles(x, y, color) {
+        for (let i = 0; i < 8; i++) {
+            particles.push({
+                x: x,
+                y: y,
+                dx: (Math.random() - 0.5) * 6,
+                dy: (Math.random() - 0.5) * 6,
+                radius: Math.random() * 3 + 1,
+                color: color,
+                alpha: 1,
+                decay: Math.random() * 0.03 + 0.02
+            });
+        }
+    }
+
+    // エフェクト: 画面揺れのトリガー
+    function triggerShake(intensity) {
+        shakeDuration = intensity;
+    }
+
+    // アイテムドロップ
+    function dropItem(x, y, type) {
+        items.push({ x: x, y: y, dy: 2, type: type, radius: 8 });
+    }
+
+    // 衝突判定
+    function collisionDetection() {
+        for (let c = 0; c < brickColumnCount; c++) {
+            for (let r = 0; r < brickRowCount; r++) {
+                const b = bricks[c][r];
+                if (b.status === 1) {
+                    
+                    // ボールとブロックの衝突判定
+                    for (let i = 0; i < balls.length; i++) {
+                        const ball = balls[i];
+                        if (ball.x > b.x && ball.x < b.x + brickWidth && ball.y > b.y && ball.y < b.y + brickHeight) {
+                            
+                            if (b.isStone) {
+                                // 鉄ブロックは壊れない（ファイヤーボールでも反射する）
+                                ball.dy = -ball.dy;
+                                triggerShake(3);
+                            } else {
+                                // 通常ブロックの破壊
+                                if (!ball.isFire) {
+                                    ball.dy = -ball.dy; // 貫通ボールでなければ反射
+                                }
+                                destroyBrick(b, c, r);
+                            }
+                        }
+                    }
+
+                    // レーザーとブロックの衝突判定
+                    for (let l = lasers.length - 1; l >= 0; l--) {
+                        const laser = lasers[l];
+                        if (laser.x > b.x && laser.x < b.x + brickWidth && laser.y > b.y && laser.y < b.y + brickHeight) {
+                            lasers.splice(l, 1);
+                            if (!b.isStone) {
+                                destroyBrick(b, c, r);
+                            } else {
+                                triggerShake(2);
+                            }
+                        }
+                    }
+
+                }
+            }
+        }
+    }
+
+    // ブロック破壊共通処理
+    function destroyBrick(brick, c, r) {
+        brick.status = 0;
+        createParticles(brick.x + brickWidth / 2, brick.y + brickHeight / 2, brick.color);
+        triggerShake(5);
+
+        // コンボカウントアップ
+        combo++;
+        comboTimer = 120; // 2秒間コンボ維持
+
+        // --- スコア＆コンボ計算の修正 ---
+        const baseScore = 10;
+        let earnedScore = baseScore;
+
+        if (combo > 1) {
+            // 2コンボ以上の場合：基本点10点 ＋ コンボ数に応じた特別ボーナス(combo * 15)
+            const comboBonus = combo * 15;
+            earnedScore += comboBonus;
+            
+            // コンボ中であることを強調した表示
+            comboText.innerText = `${combo} COMBO! (+${earnedScore})`;
+        } else {
+            // 1コンボ目の通常加点
+            comboText.innerText = "";
+        }
+
+        score += earnedScore;
+        scoreText.innerText = score;
+        // ------------------------------
+
+        // アイテムドロップ
+        if (brick.item) {
+            dropItem(brick.x + brickWidth / 2, brick.y + brickHeight, brick.item);
+        }
+
+        if (checkWin()) {
+            alert("STAGE CLEAR!! スコア: " + score);
+            document.location.reload();
+        }
+    }
+
+    function checkWin() {
+        for (let c = 0; c < brickColumnCount; c++) {
+            for (let r = 0; r < brickRowCount; r++) {
+                // 通常ブロックが残っているかチェック（鉄ブロックは残っていてもクリア）
+                if (bricks[c][r].status === 1 && !bricks[c][r].isStone) return false;
+            }
+        }
+        return true;
+    }
+
+    // 描画関数群
+    function drawBalls() {
+        balls.forEach(ball => {
+            ctx.beginPath();
+            ctx.arc(ball.x, ball.y, ball.radius, 0, Math.PI * 2);
+            ctx.fillStyle = ball.isFire ? "#ff3300" : ball.color;
+            ctx.shadowBlur = ball.isFire ? 20 : 10;
+            ctx.shadowColor = ball.isFire ? "#ff3300" : ball.color;
+            ctx.fill();
+            ctx.closePath();
+            ctx.shadowBlur = 0;
+        });
+    }
+
+    function drawPaddle() {
+        ctx.beginPath();
+        ctx.rect(paddleX, canvas.height - paddleHeight, paddleWidth, paddleHeight);
+        ctx.fillStyle = paddleColor;
+        ctx.fill();
+        ctx.closePath();
+
+        // レーザー装備中は銃口を簡易描画
+        if (currentPowerUp === 'laser') {
+            ctx.fillStyle = "#33ff57";
+            ctx.fillRect(paddleX, canvas.height - paddleHeight - 4, 6, 4);
+            ctx.fillRect(paddleX + paddleWidth - 6, canvas.height - paddleHeight - 4, 6, 4);
+        }
+    }
+
+    function drawBricks() {
+        for (let c = 0; c < brickColumnCount; c++) {
+            for (let r = 0; r < brickRowCount; r++) {
+                const b = bricks[c][r];
+                if (b.status === 1) {
+                    const brickX = c * (brickWidth + brickPadding) + brickOffsetLeft;
+                    const brickY = r * (brickHeight + brickPadding) + brickOffsetTop;
+                    b.x = brickX;
+                    b.y = brickY;
+                    
+                    ctx.beginPath();
+                    ctx.rect(brickX, brickY, brickWidth, brickHeight);
+                    ctx.fillStyle = b.color;
+                    ctx.fill();
+                    ctx.closePath();
+
+                    // メタリックなお邪魔石ブロックのデザイン
+                    if (b.isStone) {
+                        ctx.strokeStyle = "#ffffff";
+                        ctx.lineWidth = 1.5;
+                        ctx.strokeRect(brickX + 2, brickY + 2, brickWidth - 4, brickHeight - 4);
+                    } else if (b.item) {
+                        // アイテム付きブロックに光る「?」マーク
+                        ctx.fillStyle = "rgba(255, 255, 255, 0.7)";
+                        ctx.font = "bold 10px sans-serif";
+                        ctx.fillText("?", brickX + brickWidth/2 - 3, brickY + brickHeight/2 + 4);
+                    }
+                }
+            }
+        }
+    }
+
+    function drawItems() {
+        items.forEach((item, index) => {
+            item.y += item.dy;
+            ctx.beginPath();
+            ctx.arc(item.x, item.y, item.radius, 0, Math.PI * 2);
+            
+            // アイテムの色
+            if (item.type === 'widen') ctx.fillStyle = "#ff007f";      // 巨大化（ピンク）
+            else if (item.type === 'multiball') ctx.fillStyle = "#ffff00"; // マルチ（黄）
+            else if (item.type === 'laser') ctx.fillStyle = "#33ff57";    // レーザー（緑）
+            else if (item.type === 'fire') ctx.fillStyle = "#ff3300";     // ファイヤー（赤）
+
+            ctx.fill();
+            ctx.closePath();
+
+            // パドルとのキャッチ判定
+            if (item.y + item.radius > canvas.height - paddleHeight && item.x > paddleX && item.x < paddleX + paddleWidth) {
+                activatePowerUp(item.type);
+                items.splice(index, 1);
+            } else if (item.y > canvas.height) {
+                items.splice(index, 1);
+            }
+        });
+    }
+
+    function drawLasers() {
+        lasers.forEach((laser, index) => {
+            laser.y += laser.dy;
+            ctx.fillStyle = "#33ff57";
+            ctx.shadowBlur = 8;
+            ctx.shadowColor = "#33ff57";
+            ctx.fillRect(laser.x - 1, laser.y, 3, 10);
+            ctx.shadowBlur = 0;
+
+            if (laser.y < 0) {
+                lasers.splice(index, 1);
+            }
+        });
+    }
+
+    function drawParticles() {
+        for (let i = particles.length - 1; i >= 0; i--) {
+            const p = particles[i];
+            p.x += p.dx;
+            p.y += p.dy;
+            p.alpha -= p.decay;
+
+            if (p.alpha <= 0) {
+                particles.splice(i, 1);
+                continue;
+            }
+
+            ctx.save();
+            ctx.globalAlpha = p.alpha;
+            ctx.beginPath();
+            ctx.arc(p.x, p.y, p.radius, 0, Math.PI * 2);
+            ctx.fillStyle = p.color;
+            ctx.fill();
+            ctx.restore();
+        }
+    }
+
+    // パワーアップ発動
+    function activatePowerUp(type) {
+        resetPowerUps(); // 他のパワーアップを一度クリア
+        currentPowerUp = type;
+
+        if (type === 'widen') {
+            paddleWidth = basePaddleWidth * 1.6;
+            paddleColor = "#ff007f";
+            powerUpTimer = 500;
+        } else if (type === 'multiball') {
+            const currentBall = balls[0] || { x: canvas.width/2, y: canvas.height-30, dx: 3, dy: -3 };
+            for(let i=0; i<2; i++) { // 一気に2個増やして3球にする！
+                balls.push({
+                    x: currentBall.x,
+                    y: currentBall.y,
+                    dx: (Math.random() - 0.5) * 6,
+                    dy: -Math.abs(currentBall.dy),
+                    radius: 8,
+                    color: "#ffff00",
+                    isFire: false
+                });
+            }
+        } else if (type === 'laser') {
+            paddleColor = "#33ff57";
+            powerUpTimer = 400; // レーザー制限時間
+        } else if (type === 'fire') {
+            paddleColor = "#ff3300";
+            balls.forEach(b => b.isFire = true);
+            powerUpTimer = 300; // 貫通制限時間
+        }
+    }
+
+    // パワーアップ状態の初期化
+    function resetPowerUps() {
+        paddleWidth = basePaddleWidth;
+        paddleColor = "#00d2ff";
+        balls.forEach(b => b.isFire = false);
+        currentPowerUp = null;
+    }
+
+    // メインループ
+    function draw() {
+        // スクリーンシェイク（画面揺れエフェクト）の適用
+        if (shakeDuration > 0) {
+            const dx = (Math.random() - 0.5) * shakeDuration;
+            const dy = (Math.random() - 0.5) * shakeDuration;
+            canvas.style.transform = `translate(${dx}px, ${dy}px)`;
+            shakeDuration--;
+        } else {
+            canvas.style.transform = `translate(0px, 0px)`;
+        }
+
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+        drawBricks();
+        drawBalls();
+        drawPaddle();
+        drawLasers();
+        drawItems();
+        drawParticles();
+        collisionDetection();
+
+        // タイマーの減少
+        if (comboTimer > 0) {
+            comboTimer--;
+            if (comboTimer === 0) {
+                combo = 0;
+                comboText.innerText = "";
+            }
+        }
+
+        if (powerUpTimer > 0) {
+            powerUpTimer--;
+            if (powerUpTimer === 0) {
+                resetPowerUps();
+            }
+        }
+
+        // ボール物理処理
+        for (let i = balls.length - 1; i >= 0; i--) {
+            let ball = balls[i];
+
+            if (ball.x + ball.dx > canvas.width - ball.radius || ball.x + ball.dx < ball.radius) {
+                ball.dx = -ball.dx;
+                triggerShake(2);
+            }
+            if (ball.y + ball.dy < ball.radius) {
+                ball.dy = -ball.dy;
+                triggerShake(2);
+            } else if (ball.y + ball.dy > canvas.height - ball.radius) {
+                if (ball.x > paddleX && ball.x < paddleX + paddleWidth) {
+                    let hitPoint = ball.x - (paddleX + paddleWidth / 2);
+                    ball.dx = hitPoint * 0.15;
+                    ball.dy = -ball.dy;
+                    triggerShake(3);
+                } else {
+                    balls.splice(i, 1);
+                    continue; 
+                }
+            }
+
+            ball.x += ball.dx;
+            ball.y += ball.dy;
+        }
+
+        if (balls.length === 0) {
+            alert("GAME OVER\n最終スコア: " + score);
+            document.location.reload();
+            return;
+        }
+
+        requestAnimationFrame(draw);
+    }
+
+    draw();
+</script>
+</body>
+</html>
